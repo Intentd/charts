@@ -1,0 +1,94 @@
+{{- /* RabbitMQ clusters (Cluster Operator) and their topology (Messaging Topology Operator): vhosts, users, permissions */}}
+{{- range $cluster, $mq := .Values.rabbitmq }}
+{{- if ne ($mq.enabled | toString) "false" }}
+  {{- $spec := dict "replicas" ($mq.replicas | default 1) }}
+  {{- with $mq.image }}{{- $_ := set $spec "image" . }}{{- end }}
+  {{- with $mq.resources }}{{- $_ := set $spec "resources" . }}{{- end }}
+  {{- $persistence := dict "storage" (($mq.persistence | default dict).storage | default "5Gi") }}
+  {{- with ($mq.persistence | default dict).storageClassName }}{{- $_ := set $persistence "storageClassName" . }}{{- end }}
+  {{- $_ := set $spec "persistence" $persistence }}
+  {{- with $mq.additionalConfig }}{{- $_ := set $spec "rabbitmq" (dict "additionalConfig" .) }}{{- end }}
+  {{- /* spec: anything else of the RabbitmqCluster spec; it wins over the fields above */}}
+  {{- $spec = mergeOverwrite $spec (deepCopy ($mq.spec | default dict)) }}
+---
+apiVersion: rabbitmq.com/v1beta1
+kind: RabbitmqCluster
+metadata:
+  name: {{ $cluster }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $cluster "component" "rabbitmq" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $spec | nindent 2 }}
+
+{{- range $vhost := $mq.vhosts }}
+  {{- $name := include "data-services.objectName" (list $cluster "vhost" $vhost) }}
+---
+apiVersion: rabbitmq.com/v1beta1
+kind: Vhost
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "rabbitmq" "root" $) | nindent 4 }}
+  annotations:
+    # After the RabbitmqCluster (wave 0) is up
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  name: {{ $vhost | quote }}
+  rabbitmqClusterReference:
+    name: {{ $cluster }}
+{{- end }}
+
+{{- range $user, $u := $mq.users }}
+  {{- $u = $u | default dict }}
+  {{- $userObject := include "data-services.objectName" (list $cluster "user" $user) }}
+  {{- $credentials := $u.credentials | default dict }}
+  {{- $secret := $credentials.secretName | default (include "data-services.objectName" (list $cluster $user)) }}
+---
+apiVersion: rabbitmq.com/v1beta1
+kind: User
+metadata:
+  name: {{ $userObject }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $userObject "component" "rabbitmq" "root" $) | nindent 4 }}
+  annotations:
+    # After the RabbitmqCluster and the credentials Secret (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  tags: {{ $u.tags | default list | toJson }}
+  rabbitmqClusterReference:
+    name: {{ $cluster }}
+  importCredentialsSecret:
+    name: {{ $secret }}
+{{- /* The Topology Operator only reads credentials Secrets that carry this label */}}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $secret "username" $user "credential" $credentials "type" "Opaque" "component" "rabbitmq" "labels" (dict "rabbitmq.com/topology-operator" "true")) }}
+
+  {{- range $vhost, $p := $u.permissions }}
+    {{- if not (has $vhost $mq.vhosts) }}
+      {{- fail (printf "rabbitmq.%s.users.%s.permissions: vhost '%s' is not in rabbitmq.%s.vhosts" $cluster $user $vhost $cluster) }}
+    {{- end }}
+    {{- $p = $p | default dict }}
+    {{- $name := include "data-services.objectName" (list $cluster "permission" $user $vhost) }}
+---
+apiVersion: rabbitmq.com/v1beta1
+kind: Permission
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "rabbitmq" "root" $) | nindent 4 }}
+  annotations:
+    # After its User and Vhost (wave 1): created earlier, the operator fails it (missing User) and waits
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  vhost: {{ $vhost | quote }}
+  userReference:
+    name: {{ $userObject }}
+  permissions:
+    configure: {{ $p.configure | default "" | quote }}
+    write: {{ $p.write | default "" | quote }}
+    read: {{ $p.read | default "" | quote }}
+  rabbitmqClusterReference:
+    name: {{ $cluster }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

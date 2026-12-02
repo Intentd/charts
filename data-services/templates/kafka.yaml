@@ -1,0 +1,128 @@
+{{- /* Kafka clusters (Strimzi): one Kafka in KRaft mode with one dual-role node pool per entry, its topics and users */}}
+{{- range $cluster, $k := .Values.kafka }}
+{{- $k = $k | default dict }}
+{{- if ne ($k.enabled | toString) "false" }}
+  {{- $replicas := int ($k.replicas | default 1) }}
+  {{- /* Internal topics can't have more replicas than there are brokers */}}
+  {{- $rf := min $replicas 3 }}
+  {{- $isr := ternary 2 1 (ge $replicas 3) }}
+
+  {{- $listeners := $k.listeners | default (list
+        (dict "name" "plain" "port" 9092 "type" "internal" "tls" false)
+        (dict "name" "tls" "port" 9093 "type" "internal" "tls" true)) }}
+  {{- $config := dict
+        "offsets.topic.replication.factor" $rf
+        "transaction.state.log.replication.factor" $rf
+        "transaction.state.log.min.isr" $isr
+        "default.replication.factor" $rf
+        "min.insync.replicas" $isr }}
+  {{- $config = mergeOverwrite $config (deepCopy ($k.config | default dict)) }}
+  {{- $kafka := dict "listeners" $listeners "config" $config }}
+  {{- with $k.version }}{{- $_ := set $kafka "version" . }}{{- end }}
+  {{- with $k.metadataVersion }}{{- $_ := set $kafka "metadataVersion" . }}{{- end }}
+  {{- /* The entity operator manages the topics and users below */}}
+  {{- $spec := dict "kafka" $kafka "entityOperator" (dict "topicOperator" dict "userOperator" dict) }}
+  {{- /* spec: anything else of the Kafka spec; it wins over the fields above */}}
+  {{- $spec = mergeOverwrite $spec (deepCopy ($k.spec | default dict)) }}
+
+  {{- $storage := $k.storage | default dict }}
+  {{- $volume := dict "id" 0 "type" "persistent-claim" "size" ($storage.size | default "10Gi") "deleteClaim" ($storage.deleteClaim | default false) "kraftMetadata" "shared" }}
+  {{- with $storage.storageClass }}{{- $_ := set $volume "class" . }}{{- end }}
+  {{- $pool := dict "replicas" $replicas "roles" (list "controller" "broker") "storage" (dict "type" "jbod" "volumes" (list $volume)) }}
+  {{- with $k.resources }}{{- $_ := set $pool "resources" . }}{{- end }}
+  {{- /* nodePool: anything else of the KafkaNodePool spec; it wins over the fields above */}}
+  {{- $pool = mergeOverwrite $pool (deepCopy ($k.nodePool | default dict)) }}
+  {{- $poolName := include "data-services.objectName" (list $cluster "pool") }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: {{ $poolName }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "data-services.labels" (dict "name" $poolName "component" "kafka" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $pool | nindent 2 }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: {{ $cluster }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $cluster "component" "kafka" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $spec | nindent 2 }}
+
+{{- $defaults := $k.topicDefaults | default dict }}
+{{- range $topic, $t := $k.topics }}
+  {{- $t = $t | default dict }}
+  {{- if ne ($t.enabled | toString) "false" }}
+  {{- if not (regexMatch "^[a-zA-Z0-9._-]+$" $topic) }}
+    {{- fail (printf "kafka.%s.topics.%s: a topic name is letters, digits, '.', '_' and '-'" $cluster $topic) }}
+  {{- end }}
+  {{- /* A topic name that is a valid object name is the object's name; any other gets a derived name and topicName */}}
+  {{- $valid := regexMatch "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$" $topic }}
+  {{- $name := ternary $topic (include "data-services.objectName" (list $cluster $topic)) $valid }}
+  {{- $topicSpec := dict
+        "partitions" (int ($t.partitions | default ($defaults.partitions | default 1)))
+        "replicas" (int ($t.replicas | default ($defaults.replicas | default $rf))) }}
+  {{- $topicConfig := mergeOverwrite (deepCopy ($defaults.config | default dict)) (deepCopy ($t.config | default dict)) }}
+  {{- if $topicConfig }}{{- $_ := set $topicSpec "config" $topicConfig }}{{- end }}
+  {{- if not $valid }}{{- $_ := set $topicSpec "topicName" $topic }}{{- end }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: {{ $name }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "data-services.labels" (dict "name" $name "component" "kafka" "root" $) | nindent 4 }}
+  annotations:
+    # After the Kafka cluster (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+    {{- with $t.description }}
+    description: {{ . | quote }}
+    {{- end }}
+spec:
+  {{- toYaml $topicSpec | nindent 2 }}
+  {{- end }}
+{{- end }}
+
+{{- range $user, $u := $k.users }}
+  {{- $u = $u | default dict }}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]{0,61}[a-z0-9])?$" $user) }}
+    {{- fail (printf "kafka.%s.users.%s: a user name is lower-case letters, digits, '-' and '.'" $cluster $user) }}
+  {{- end }}
+  {{- $auth := $u.authentication | default "scram-sha-512" }}
+  {{- if not (has $auth (list "scram-sha-512" "tls" "tls-external")) }}
+    {{- fail (printf "kafka.%s.users.%s.authentication must be scram-sha-512, tls or tls-external (got '%s')" $cluster $user $auth) }}
+  {{- end }}
+  {{- $authentication := dict "type" $auth }}
+  {{- $password := $u.password | default dict }}
+  {{- $secret := $password.secretName | default (include "data-services.objectName" (list $cluster $user "password")) }}
+  {{- /* A password from the secret store; without one, the User Operator generates it into the Secret <user> */}}
+  {{- if and (eq $auth "scram-sha-512") ($password.remoteRef | default dict).key }}
+    {{- $_ := set $authentication "password" (dict "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "password"))) }}
+  {{- end }}
+  {{- $userSpec := dict "authentication" $authentication }}
+  {{- with $u.acls }}{{- $_ := set $userSpec "authorization" (dict "type" "simple" "acls" .) }}{{- end }}
+  {{- with $u.quotas }}{{- $_ := set $userSpec "quotas" . }}{{- end }}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: {{ $user }}
+  labels:
+    strimzi.io/cluster: {{ $cluster }}
+    {{- include "data-services.labels" (dict "name" $user "component" "kafka" "root" $) | nindent 4 }}
+  annotations:
+    # After the Kafka cluster and the password Secret (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  {{- toYaml $userSpec | nindent 2 }}
+{{- if eq $auth "scram-sha-512" }}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $secret "username" $user "credential" $password "type" "Opaque" "component" "kafka") }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

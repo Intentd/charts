@@ -1,0 +1,202 @@
+# Data services: PostgreSQL (CloudNativePG), MariaDB (mariadb-operator), RabbitMQ (RabbitMQ Cluster + Messaging
+# Topology Operators), Redis (OT Redis Operator) and Kafka (Strimzi).
+# The operators must already run in the cluster; this chart only declares what they manage.
+# Everything is keyed by name, so an environment's values file can override one entry.
+
+# Credentials from a secret store (External Secrets). When secretStoreRef.name is set, every role or user with a
+# remoteRef gets an ExternalSecret that builds its credentials Secret. Without it, the Secrets must already exist.
+externalSecrets:
+  secretStoreRef:
+    name: ""
+    kind: ClusterSecretStore
+  refreshInterval: 1h
+
+# PostgreSQL clusters, keyed by Cluster name.
+postgres: {}
+#  app-postgres:
+#    instances: 1
+#    storage:
+#      size: 10Gi
+#      storageClass: ""            # cluster default when empty
+#    resources: {}
+#    parameters: {}               # postgresql.conf settings
+#    spec: {}                     # any other Cluster spec field; wins over the fields above
+#    roles:                       # managed roles, keyed by role name
+#      app_owner:
+#        login: false             # a group role: no password, members inherit its privileges
+#      app_service:
+#        inRoles: [app_owner]
+#        password:
+#          secretName: ""         # default: <cluster>-<role>, type kubernetes.io/basic-auth
+#          remoteRef:             # with externalSecrets.secretStoreRef: where the password is
+#            key: path/to/secret
+#            property: POSTGRES_PASSWORD
+#    databases:                   # keyed by database name
+#      app:
+#        owner: app_owner
+#        reclaimPolicy: retain    # removing it from values keeps the database
+
+# RabbitMQ clusters, keyed by RabbitmqCluster name.
+rabbitmq: {}
+#  app-rabbitmq:
+#    replicas: 1
+#    resources: {}
+#    persistence:
+#      storage: 5Gi
+#      storageClassName: ""
+#    additionalConfig: ""         # rabbitmq.conf lines
+#    spec: {}                     # any other RabbitmqCluster spec field; wins over the fields above
+#    vhosts: [app]
+#    users:                       # keyed by RabbitMQ user name
+#      app-service:
+#        tags: []
+#        credentials:
+#          secretName: ""         # default: <cluster>-<user>, keys username and password
+#          remoteRef:
+#            key: path/to/secret
+#            property: RABBITMQ_PASSWORD
+#        permissions:             # keyed by vhost, which must be in vhosts
+#          app:
+#            configure: ".*"
+#            write: ".*"
+#            read: ".*"
+
+# Redis instances (standalone), keyed by Redis name; the Service has the same name, port 6379.
+redis: {}
+#  app-redis:
+#    image: ""                    # default: quay.io/opstree/redis:v7.0.15
+#    resources: {}
+#    storage:
+#      size: 1Gi
+#      storageClass: ""
+#    spec: {}                     # any other Redis spec field; wins over the fields above
+#    password:
+#      secretName: ""             # default: <name>-password, key password
+#      remoteRef:
+#        key: path/to/secret
+#        property: REDIS_PASSWORD
+
+# MariaDB servers, keyed by MariaDB name; the Service has the same name, port 3306. MariaDB speaks the MySQL protocol.
+mariadb: {}
+#  app-mariadb:
+#    replicas: 1
+#    image: ""                    # default: the operator's
+#    resources: {}
+#    storage:
+#      size: 10Gi
+#      storageClass: ""
+#    myCnf: ""                    # my.cnf lines
+#    spec: {}                     # any other MariaDB spec field; wins over the fields above
+#    rootPassword:
+#      secretName: ""             # default: <server>-root, key password
+#      remoteRef:                 # without it, the operator generates the root password
+#        key: path/to/secret
+#        property: MARIADB_ROOT_PASSWORD
+#    databases:                   # keyed by database name
+#      app:
+#        characterSet: utf8mb4
+#        collate: utf8mb4_unicode_ci
+#        cleanupPolicy: Skip      # Skip: removing it from values keeps the database; Delete drops it
+#    users:                       # keyed by user name
+#      app_service:
+#        host: "%"
+#        maxUserConnections: 0
+#        password:
+#          secretName: ""         # default: <server>-<user>, key password
+#          remoteRef:
+#            key: path/to/secret
+#            property: MARIADB_PASSWORD
+#        grants:                  # keyed by database ('*' for all); default ALL PRIVILEGES on every table
+#          app:
+#            privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"]
+#            table: "*"
+#            grantOption: false
+
+# Kafka clusters (KRaft), keyed by Kafka name; one dual-role (controller and broker) node pool each. Brokers are at
+# <name>-kafka-bootstrap:9092 (plain) and :9093 (TLS) unless listeners says otherwise.
+kafka: {}
+#  app-kafka:
+#    replicas: 1                  # nodes; internal topics replicate to min(replicas, 3)
+#    version: ""                  # default: the operator's Kafka version
+#    metadataVersion: ""
+#    resources: {}
+#    storage:
+#      size: 10Gi
+#      storageClass: ""
+#      deleteClaim: false         # keep the volumes when the cluster is deleted
+#    listeners: []                # default: plain 9092 and tls 9093, internal; add authentication: {type: scram-sha-512}
+#                                 # to a listener for users to sign in on it
+#    config: {}                   # broker settings; win over the replication defaults
+#    spec: {}                     # any other Kafka spec field; wins over the fields above (e.g. kafka.authorization)
+#    nodePool: {}                 # any other KafkaNodePool spec field
+#    topicDefaults:               # for every topic below that doesn't set its own
+#      partitions: 1
+#      replicas: 0                # default: min(replicas, 3)
+#      config: {}
+#    topics:                      # keyed by topic name: letters, digits, '.', '_', '-'
+#      orders:
+#        partitions: 3
+#        replicas: 1
+#        config:
+#          retention.ms: 604800000
+#        description: ""
+#        enabled: true
+#    users:                       # keyed by user name
+#      app-service:
+#        authentication: scram-sha-512   # scram-sha-512, tls or tls-external
+#        password:                # scram-sha-512 only
+#          secretName: ""         # default: <cluster>-<user>-password, key password
+#          remoteRef:             # without it, the User Operator generates the password into the Secret <user>
+#            key: path/to/secret
+#            property: KAFKA_PASSWORD
+#        acls: []                 # Strimzi simple authorization ACLs; needs spec.kafka.authorization
+#        quotas: {}
+
+# Connections: one Secret per application, keyed by Secret name, holding its connection settings, built from the
+# passwords of the role and user it names (read from the same store keys, so each password lives in one place).
+# The application lists this one Secret in its envFrom. Needs externalSecrets.secretStoreRef.
+connections: {}
+#  app-service-data:
+#    postgres:
+#      cluster: app-postgres       # one of postgres
+#      role: app_service           # a login role with password.remoteRef
+#      database: app               # one of that cluster's databases
+#      key: DATABASE_URL           # the Secret key (environment variable)
+#      format: keyvalue            # keyvalue (Host=...;Port=...; e.g. Npgsql), the default, or uri (postgresql://...)
+#      host: ""                    # default: <cluster>-rw (the read-write service)
+#      port: 5432
+#      options: {}                 # appended: ?k=v for uri, ;K=V for keyvalue (e.g. sslmode / SSL Mode)
+#    rabbitmq:
+#      cluster: app-rabbitmq       # one of rabbitmq
+#      user: app-service           # a user with credentials.remoteRef
+#      vhost: app                  # one of that cluster's vhosts
+#      key: AMQP_URI
+#      scheme: amqp                # amqp or amqps (port 5671)
+#      host: ""                    # default: <cluster>
+#    redis:
+#      instance: app-redis         # one of redis
+#      key: REDIS_URL
+#      format: keyvalue            # keyvalue (host:port,password=...; StackExchange.Redis), the default, or uri
+#                                  # StackExchange.Redis)
+#      host: ""                    # default: <instance>
+#      port: 6379
+#      database: ""                # uri only
+#      options: {}                 # keyvalue only: appended as ,k=v (e.g. abortConnect: false)
+#    mariadb:
+#      server: app-mariadb         # one of mariadb
+#      user: app_service           # a user with password.remoteRef
+#      database: app               # one of that server's databases
+#      key: MARIADB_URL
+#      format: keyvalue            # keyvalue (Server=...;User ID=...; e.g. MySqlConnector), the default, or uri (mysql://...)
+#      host: ""                    # default: <server>
+#      port: 3306
+#      options: {}
+#    kafka:
+#      cluster: app-kafka          # one of kafka
+#      user: app-service           # a scram-sha-512 user with password.remoteRef
+#      host: ""                    # default: <cluster>-kafka-bootstrap
+#      port: 9092
+#      keys:                       # the Secret keys
+#        bootstrap: KAFKA_BOOTSTRAP_SERVERS
+#        username: KAFKA_USERNAME
+#        password: KAFKA_PASSWORD

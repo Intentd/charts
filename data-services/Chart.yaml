@@ -1,0 +1,9 @@
+apiVersion: v2
+name: data-services
+description: >-
+  PostgreSQL (CloudNativePG), MariaDB (mariadb-operator), RabbitMQ (RabbitMQ Cluster and Messaging Topology
+  Operators), Redis (OT Redis Operator) and Kafka (Strimzi) declared from values: clusters, databases, roles, users,
+  grants, vhosts, permissions, Redis instances and Kafka topics, with credentials optionally from External Secrets
+type: application
+version: 0.1.0
+appVersion: "1.0"

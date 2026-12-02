@@ -1,0 +1,75 @@
+{{- /* PostgreSQL clusters (CloudNativePG): one Cluster per entry, its managed roles, and one Database per database */}}
+{{- range $cluster, $pg := .Values.postgres }}
+{{- if ne ($pg.enabled | toString) "false" }}
+  {{- $roles := list }}
+  {{- range $role, $r := $pg.roles }}
+    {{- if not (regexMatch "^[a-z_][a-z0-9_]*$" $role) }}
+      {{- fail (printf "postgres.%s.roles.%s: a role name is lower-case letters, digits and '_', not starting with a digit" $cluster $role) }}
+    {{- end }}
+    {{- $entry := dict "name" $role "ensure" "present" "login" (ne ($r.login | toString) "false") }}
+    {{- with $r.inRoles }}{{- $_ := set $entry "inRoles" . }}{{- end }}
+    {{- with $r.connectionLimit }}{{- $_ := set $entry "connectionLimit" . }}{{- end }}
+    {{- with $r.comment }}{{- $_ := set $entry "comment" . }}{{- end }}
+    {{- if ne ($r.login | toString) "false" }}
+      {{- $secret := ($r.password | default dict).secretName | default (include "data-services.objectName" (list $cluster $role)) }}
+      {{- $_ := set $entry "passwordSecret" (dict "name" $secret) }}
+    {{- end }}
+    {{- $roles = append $roles $entry }}
+  {{- end }}
+
+  {{- $spec := dict "instances" ($pg.instances | default 1) }}
+  {{- with $pg.imageName }}{{- $_ := set $spec "imageName" . }}{{- end }}
+  {{- $storage := dict "size" (($pg.storage | default dict).size | default "10Gi") }}
+  {{- with ($pg.storage | default dict).storageClass }}{{- $_ := set $storage "storageClass" . }}{{- end }}
+  {{- $_ := set $spec "storage" $storage }}
+  {{- with $pg.resources }}{{- $_ := set $spec "resources" . }}{{- end }}
+  {{- with $pg.parameters }}{{- $_ := set $spec "postgresql" (dict "parameters" .) }}{{- end }}
+  {{- if $roles }}{{- $_ := set $spec "managed" (dict "roles" $roles) }}{{- end }}
+  {{- /* spec: anything else of the Cluster spec; it wins over the fields above */}}
+  {{- $spec = mergeOverwrite $spec (deepCopy ($pg.spec | default dict)) }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $cluster }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $cluster "component" "postgres" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $spec | nindent 2 }}
+
+{{- range $db, $d := $pg.databases }}
+  {{- if not (regexMatch "^[a-z_][a-z0-9_]*$" $db) }}
+    {{- fail (printf "postgres.%s.databases.%s: a database name is lower-case letters, digits and '_', not starting with a digit" $cluster $db) }}
+  {{- end }}
+  {{- $name := include "data-services.objectName" (list $cluster $db) }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "postgres" "root" $) | nindent 4 }}
+  annotations:
+    # After the Cluster and its roles (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  cluster:
+    name: {{ $cluster }}
+  name: {{ $db }}
+  owner: {{ ($d | default dict).owner | required (printf "postgres.%s.databases.%s.owner is required" $cluster $db) }}
+  ensure: present
+  {{- /* retain: removing a database from values never drops it */}}
+  databaseReclaimPolicy: {{ ($d | default dict).reclaimPolicy | default "retain" }}
+{{- end }}
+
+{{- range $role, $r := $pg.roles }}
+  {{- if ne ($r.login | toString) "false" }}
+    {{- $password := $r.password | default dict }}
+    {{- $secret := $password.secretName | default (include "data-services.objectName" (list $cluster $role)) }}
+{{- /* cnpg.io/reload: CloudNativePG watches the Secret, so a password that arrives after the role (External
+     Secrets syncing late) or changes later is applied without anyone touching the Cluster. */}}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $secret "username" $role "credential" $password "type" "kubernetes.io/basic-auth" "component" "postgres" "labels" (dict "cnpg.io/reload" "true")) }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

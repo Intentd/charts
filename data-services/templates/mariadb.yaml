@@ -1,0 +1,121 @@
+{{- /* MariaDB servers (mariadb-operator): one MariaDB per entry, its databases, users and their grants */}}
+{{- range $server, $m := .Values.mariadb }}
+{{- $m = $m | default dict }}
+{{- if ne ($m.enabled | toString) "false" }}
+  {{- $root := $m.rootPassword | default dict }}
+  {{- $rootSecret := $root.secretName | default (include "data-services.objectName" (list $server "root")) }}
+  {{- /* The root password from the secret store; without one, the operator generates it into <server>-root */}}
+  {{- $rootRef := dict "name" $rootSecret "key" "password" }}
+  {{- if not ($root.remoteRef | default dict).key }}{{- $_ := set $rootRef "generate" true }}{{- end }}
+
+  {{- $spec := dict "replicas" (int ($m.replicas | default 1)) "rootPasswordSecretKeyRef" $rootRef }}
+  {{- with $m.image }}{{- $_ := set $spec "image" . }}{{- end }}
+  {{- $storage := dict "size" (($m.storage | default dict).size | default "10Gi") }}
+  {{- with ($m.storage | default dict).storageClass }}{{- $_ := set $storage "storageClassName" . }}{{- end }}
+  {{- $_ := set $spec "storage" $storage }}
+  {{- with $m.resources }}{{- $_ := set $spec "resources" . }}{{- end }}
+  {{- with $m.myCnf }}{{- $_ := set $spec "myCnf" . }}{{- end }}
+  {{- /* spec: anything else of the MariaDB spec; it wins over the fields above */}}
+  {{- $spec = mergeOverwrite $spec (deepCopy ($m.spec | default dict)) }}
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: MariaDB
+metadata:
+  name: {{ $server }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $server "component" "mariadb" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $spec | nindent 2 }}
+{{- if ($root.remoteRef | default dict).key }}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $rootSecret "username" "root" "credential" $root "type" "Opaque" "component" "mariadb") }}
+{{- end }}
+
+{{- range $db, $d := $m.databases }}
+  {{- $d = $d | default dict }}
+  {{- if not (regexMatch "^[a-zA-Z0-9_]+$" $db) }}
+    {{- fail (printf "mariadb.%s.databases.%s: a database name is letters, digits and '_'" $server $db) }}
+  {{- end }}
+  {{- $name := include "data-services.objectName" (list $server $db) }}
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: Database
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "mariadb" "root" $) | nindent 4 }}
+  annotations:
+    # After the MariaDB (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  mariaDbRef:
+    name: {{ $server }}
+  name: {{ $db }}
+  characterSet: {{ $d.characterSet | default "utf8mb4" }}
+  collate: {{ $d.collate | default "utf8mb4_unicode_ci" }}
+  {{- /* Skip: removing a database from values never drops it */}}
+  cleanupPolicy: {{ $d.cleanupPolicy | default "Skip" }}
+{{- end }}
+
+{{- range $user, $u := $m.users }}
+  {{- $u = $u | default dict }}
+  {{- if not (regexMatch "^[a-zA-Z0-9_-]+$" $user) }}
+    {{- fail (printf "mariadb.%s.users.%s: a user name is letters, digits, '_' and '-'" $server $user) }}
+  {{- end }}
+  {{- $host := $u.host | default "%" }}
+  {{- $password := $u.password | default dict }}
+  {{- $secret := $password.secretName | default (include "data-services.objectName" (list $server $user)) }}
+  {{- $userObject := include "data-services.objectName" (list $server "user" $user) }}
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: User
+metadata:
+  name: {{ $userObject }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $userObject "component" "mariadb" "root" $) | nindent 4 }}
+  annotations:
+    # After the MariaDB and the password Secret (wave 0)
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  mariaDbRef:
+    name: {{ $server }}
+  name: {{ $user }}
+  host: {{ $host | quote }}
+  passwordSecretKeyRef:
+    name: {{ $secret }}
+    key: password
+  {{- with $u.maxUserConnections }}
+  maxUserConnections: {{ . }}
+  {{- end }}
+  cleanupPolicy: {{ $u.cleanupPolicy | default "Skip" }}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $secret "username" $user "credential" $password "type" "Opaque" "component" "mariadb") }}
+
+  {{- range $db, $g := $u.grants }}
+    {{- $g = $g | default dict }}
+    {{- if and (ne $db "*") (not (hasKey ($m.databases | default dict) $db)) }}
+      {{- fail (printf "mariadb.%s.users.%s.grants: database '%s' is not in mariadb.%s.databases ('*' for all)" $server $user $db $server) }}
+    {{- end }}
+    {{- $name := include "data-services.objectName" (list $server "grant" $user (ternary "all" $db (eq $db "*"))) }}
+---
+apiVersion: k8s.mariadb.com/v1alpha1
+kind: Grant
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "mariadb" "root" $) | nindent 4 }}
+  annotations:
+    # After its User and Database (wave 1)
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  mariaDbRef:
+    name: {{ $server }}
+  username: {{ $user }}
+  host: {{ $host | quote }}
+  database: {{ $db | quote }}
+  table: {{ $g.table | default "*" | quote }}
+  privileges: {{ $g.privileges | default (list "ALL PRIVILEGES") | toJson }}
+  grantOption: {{ $g.grantOption | default false }}
+  cleanupPolicy: {{ $g.cleanupPolicy | default "Skip" }}
+  {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

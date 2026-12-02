@@ -1,0 +1,25 @@
+{{- /* Redis instances (OT Redis Operator): one standalone Redis per entry, with its password from the secret store */}}
+{{- range $name, $r := .Values.redis }}
+{{- $r = $r | default dict }}
+{{- if ne ($r.enabled | toString) "false" }}
+  {{- $password := $r.password | default dict }}
+  {{- $secret := $password.secretName | default (include "data-services.objectName" (list $name "password")) }}
+  {{- $kubernetesConfig := dict "image" ($r.image | default "quay.io/opstree/redis:v7.0.15") "imagePullPolicy" "IfNotPresent" "redisSecret" (dict "name" $secret "key" "password") }}
+  {{- with $r.resources }}{{- $_ := set $kubernetesConfig "resources" . }}{{- end }}
+  {{- $pvc := dict "accessModes" (list "ReadWriteOnce") "resources" (dict "requests" (dict "storage" (($r.storage | default dict).size | default "1Gi"))) }}
+  {{- with ($r.storage | default dict).storageClass }}{{- $_ := set $pvc "storageClassName" . }}{{- end }}
+  {{- $spec := dict "kubernetesConfig" $kubernetesConfig "storage" (dict "volumeClaimTemplate" (dict "spec" $pvc)) "podSecurityContext" (dict "runAsUser" 1000 "fsGroup" 1000) }}
+  {{- /* spec: anything else of the Redis spec; it wins over the fields above */}}
+  {{- $spec = mergeOverwrite $spec (deepCopy ($r.spec | default dict)) }}
+---
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: Redis
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "redis" "root" $) | nindent 4 }}
+spec:
+  {{- toYaml $spec | nindent 2 }}
+{{ include "data-services.credentialsExternalSecret" (dict "root" $ "name" $secret "username" "default" "credential" $password "type" "Opaque" "component" "redis") }}
+{{- end }}
+{{- end }}

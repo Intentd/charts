@@ -1,0 +1,176 @@
+{{- /*
+Connections: one Secret per application with its connection settings (a PostgreSQL or MariaDB connection string, an
+AMQP URI, a Redis connection string, a Kafka bootstrap address with SASL credentials), built by one ExternalSecret from
+the passwords of the roles, users and instances it names. Each password is read from the same
+store key the role or user uses, so it lives in one place.
+*/}}
+{{- range $name, $c := .Values.connections }}
+  {{- $c = $c | default dict }}
+  {{- $store := $.Values.externalSecrets.secretStoreRef | default dict }}
+  {{- if not $store.name }}
+    {{- fail (printf "connections.%s: needs externalSecrets.secretStoreRef.name (the passwords come from the store)" $name) }}
+  {{- end }}
+  {{- $template := dict }}
+  {{- $data := list }}
+
+  {{- with $c.postgres }}
+    {{- $cluster := .cluster | required (printf "connections.%s.postgres.cluster is required" $name) }}
+    {{- $pg := index ($.Values.postgres | default dict) $cluster }}
+    {{- if not $pg }}{{- fail (printf "connections.%s.postgres.cluster '%s' is not in postgres" $name $cluster) }}{{- end }}
+    {{- $role := .role | required (printf "connections.%s.postgres.role is required" $name) }}
+    {{- $r := index ($pg.roles | default dict) $role }}
+    {{- if not $r }}{{- fail (printf "connections.%s.postgres.role '%s' is not in postgres.%s.roles" $name $role $cluster) }}{{- end }}
+    {{- $ref := ($r.password | default dict).remoteRef | default dict }}
+    {{- if not $ref.key }}{{- fail (printf "connections.%s.postgres: role '%s' has no password.remoteRef to read the password from" $name $role) }}{{- end }}
+    {{- $db := .database | required (printf "connections.%s.postgres.database is required" $name) }}
+    {{- if not (hasKey ($pg.databases | default dict) $db) }}
+      {{- fail (printf "connections.%s.postgres.database '%s' is not in postgres.%s.databases" $name $db $cluster) }}
+    {{- end }}
+    {{- $host := .host | default (printf "%s-rw" $cluster) }}
+    {{- $port := .port | default 5432 | toString }}
+    {{- $format := .format | default "keyvalue" }}
+    {{- $value := "" }}
+    {{- if eq $format "keyvalue" }}
+      {{- $value = printf "Host=%s;Port=%s;Database=%s;Username=%s;Password=%s" $host $port $db $role "{{ .postgres_password }}" }}
+      {{- range $k, $v := .options }}{{- $value = printf "%s;%s=%v" $value $k $v }}{{- end }}
+    {{- else if eq $format "uri" }}
+      {{- $value = printf "postgresql://%s:%s@%s:%s/%s" ($role | urlquery) "{{ .postgres_password | urlquery }}" $host $port ($db | urlquery) }}
+      {{- $params := list }}
+      {{- range $k, $v := .options }}{{- $params = append $params (printf "%s=%s" ($k | urlquery) (toString $v | urlquery)) }}{{- end }}
+      {{- if $params }}{{- $value = printf "%s?%s" $value (join "&" $params) }}{{- end }}
+    {{- else }}
+      {{- fail (printf "connections.%s.postgres.format must be uri or keyvalue (got '%s')" $name $format) }}
+    {{- end }}
+    {{- $_ := set $template (.key | default "DATABASE_URL") $value }}
+    {{- $data = append $data (dict "secretKey" "postgres_password" "ref" $ref) }}
+  {{- end }}
+
+  {{- with $c.rabbitmq }}
+    {{- $cluster := .cluster | required (printf "connections.%s.rabbitmq.cluster is required" $name) }}
+    {{- $mq := index ($.Values.rabbitmq | default dict) $cluster }}
+    {{- if not $mq }}{{- fail (printf "connections.%s.rabbitmq.cluster '%s' is not in rabbitmq" $name $cluster) }}{{- end }}
+    {{- $user := .user | required (printf "connections.%s.rabbitmq.user is required" $name) }}
+    {{- $u := index ($mq.users | default dict) $user }}
+    {{- if not $u }}{{- fail (printf "connections.%s.rabbitmq.user '%s' is not in rabbitmq.%s.users" $name $user $cluster) }}{{- end }}
+    {{- $ref := ($u.credentials | default dict).remoteRef | default dict }}
+    {{- if not $ref.key }}{{- fail (printf "connections.%s.rabbitmq: user '%s' has no credentials.remoteRef to read the password from" $name $user) }}{{- end }}
+    {{- $vhost := .vhost | required (printf "connections.%s.rabbitmq.vhost is required" $name) }}
+    {{- if not (has $vhost $mq.vhosts) }}
+      {{- fail (printf "connections.%s.rabbitmq.vhost '%s' is not in rabbitmq.%s.vhosts" $name $vhost $cluster) }}
+    {{- end }}
+    {{- $scheme := .scheme | default "amqp" }}
+    {{- $host := .host | default $cluster }}
+    {{- $port := .port | default (ternary 5671 5672 (eq $scheme "amqps")) | toString }}
+    {{- $value := printf "%s://%s:%s@%s:%s/%s" $scheme ($user | urlquery) "{{ .rabbitmq_password | urlquery }}" $host $port ($vhost | urlquery) }}
+    {{- $_ := set $template (.key | default "AMQP_URI") $value }}
+    {{- $data = append $data (dict "secretKey" "rabbitmq_password" "ref" $ref) }}
+  {{- end }}
+
+  {{- with $c.redis }}
+    {{- $instance := .instance | required (printf "connections.%s.redis.instance is required" $name) }}
+    {{- $rd := index ($.Values.redis | default dict) $instance }}
+    {{- if not $rd }}{{- fail (printf "connections.%s.redis.instance '%s' is not in redis" $name $instance) }}{{- end }}
+    {{- $ref := ($rd.password | default dict).remoteRef | default dict }}
+    {{- if not $ref.key }}{{- fail (printf "connections.%s.redis: instance '%s' has no password.remoteRef to read the password from" $name $instance) }}{{- end }}
+    {{- $host := .host | default $instance }}
+    {{- $port := .port | default 6379 | toString }}
+    {{- $format := .format | default "keyvalue" }}
+    {{- $value := "" }}
+    {{- if eq $format "keyvalue" }}
+      {{- $value = printf "%s:%s,password=%s" $host $port "{{ .redis_password }}" }}
+      {{- range $k, $v := .options }}{{- $value = printf "%s,%s=%v" $value $k $v }}{{- end }}
+    {{- else if eq $format "uri" }}
+      {{- $value = printf "redis://:%s@%s:%s" "{{ .redis_password | urlquery }}" $host $port }}
+      {{- with .database }}{{- $value = printf "%s/%v" $value . }}{{- end }}
+    {{- else }}
+      {{- fail (printf "connections.%s.redis.format must be uri or keyvalue (got '%s')" $name $format) }}
+    {{- end }}
+    {{- $_ := set $template (.key | default "REDIS_URL") $value }}
+    {{- $data = append $data (dict "secretKey" "redis_password" "ref" $ref) }}
+  {{- end }}
+
+  {{- with $c.mariadb }}
+    {{- $server := .server | required (printf "connections.%s.mariadb.server is required" $name) }}
+    {{- $m := index ($.Values.mariadb | default dict) $server }}
+    {{- if not $m }}{{- fail (printf "connections.%s.mariadb.server '%s' is not in mariadb" $name $server) }}{{- end }}
+    {{- $user := .user | required (printf "connections.%s.mariadb.user is required" $name) }}
+    {{- $u := index ($m.users | default dict) $user }}
+    {{- if not $u }}{{- fail (printf "connections.%s.mariadb.user '%s' is not in mariadb.%s.users" $name $user $server) }}{{- end }}
+    {{- $ref := ($u.password | default dict).remoteRef | default dict }}
+    {{- if not $ref.key }}{{- fail (printf "connections.%s.mariadb: user '%s' has no password.remoteRef to read the password from" $name $user) }}{{- end }}
+    {{- $db := .database | required (printf "connections.%s.mariadb.database is required" $name) }}
+    {{- if not (hasKey ($m.databases | default dict) $db) }}
+      {{- fail (printf "connections.%s.mariadb.database '%s' is not in mariadb.%s.databases" $name $db $server) }}
+    {{- end }}
+    {{- $host := .host | default $server }}
+    {{- $port := .port | default 3306 | toString }}
+    {{- $format := .format | default "keyvalue" }}
+    {{- $value := "" }}
+    {{- if eq $format "keyvalue" }}
+      {{- $value = printf "Server=%s;Port=%s;Database=%s;User ID=%s;Password=%s" $host $port $db $user "{{ .mariadb_password }}" }}
+      {{- range $k, $v := .options }}{{- $value = printf "%s;%s=%v" $value $k $v }}{{- end }}
+    {{- else if eq $format "uri" }}
+      {{- $value = printf "mysql://%s:%s@%s:%s/%s" ($user | urlquery) "{{ .mariadb_password | urlquery }}" $host $port ($db | urlquery) }}
+      {{- $params := list }}
+      {{- range $k, $v := .options }}{{- $params = append $params (printf "%s=%s" ($k | urlquery) (toString $v | urlquery)) }}{{- end }}
+      {{- if $params }}{{- $value = printf "%s?%s" $value (join "&" $params) }}{{- end }}
+    {{- else }}
+      {{- fail (printf "connections.%s.mariadb.format must be uri or keyvalue (got '%s')" $name $format) }}
+    {{- end }}
+    {{- $_ := set $template (.key | default "MARIADB_URL") $value }}
+    {{- $data = append $data (dict "secretKey" "mariadb_password" "ref" $ref) }}
+  {{- end }}
+
+  {{- with $c.kafka }}
+    {{- $cluster := .cluster | required (printf "connections.%s.kafka.cluster is required" $name) }}
+    {{- $k := index ($.Values.kafka | default dict) $cluster }}
+    {{- if not $k }}{{- fail (printf "connections.%s.kafka.cluster '%s' is not in kafka" $name $cluster) }}{{- end }}
+    {{- $user := .user | required (printf "connections.%s.kafka.user is required (a scram-sha-512 user)" $name) }}
+    {{- $u := index ($k.users | default dict) $user }}
+    {{- if not $u }}{{- fail (printf "connections.%s.kafka.user '%s' is not in kafka.%s.users" $name $user $cluster) }}{{- end }}
+    {{- if ne ($u.authentication | default "scram-sha-512") "scram-sha-512" }}
+      {{- fail (printf "connections.%s.kafka: user '%s' authenticates with %s; a connection carries scram-sha-512 credentials" $name $user $u.authentication) }}
+    {{- end }}
+    {{- $ref := ($u.password | default dict).remoteRef | default dict }}
+    {{- if not $ref.key }}{{- fail (printf "connections.%s.kafka: user '%s' has no password.remoteRef to read the password from" $name $user) }}{{- end }}
+    {{- $keys := .keys | default dict }}
+    {{- $_ := set $template ($keys.bootstrap | default "KAFKA_BOOTSTRAP_SERVERS") (printf "%s:%v" (.host | default (printf "%s-kafka-bootstrap" $cluster)) (.port | default 9092)) }}
+    {{- $_ := set $template ($keys.username | default "KAFKA_USERNAME") $user }}
+    {{- $_ := set $template ($keys.password | default "KAFKA_PASSWORD") "{{ .kafka_password }}" }}
+    {{- $data = append $data (dict "secretKey" "kafka_password" "ref" $ref) }}
+  {{- end }}
+
+  {{- if not $data }}
+    {{- fail (printf "connections.%s: set postgres, mariadb, rabbitmq, redis, kafka or any of them" $name) }}
+  {{- end }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "data-services.labels" (dict "name" $name "component" "connections" "root" $) | nindent 4 }}
+spec:
+  refreshInterval: {{ $.Values.externalSecrets.refreshInterval | default "1h" }}
+  secretStoreRef:
+    name: {{ $store.name }}
+    kind: {{ $store.kind | default "ClusterSecretStore" }}
+  target:
+    name: {{ $name }}
+    creationPolicy: Owner
+    template:
+      type: Opaque
+      data:
+        {{- range $k := keys $template | sortAlpha }}
+        {{ $k }}: {{ index $template $k | quote }}
+        {{- end }}
+  data:
+    {{- range $data }}
+    - secretKey: {{ .secretKey }}
+      remoteRef:
+        key: {{ .ref.key }}
+        {{- with .ref.property }}
+        property: {{ . }}
+        {{- end }}
+    {{- end }}
+{{- end }}
